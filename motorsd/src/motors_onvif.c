@@ -346,34 +346,52 @@ static void ptz_pos_read(long *pan, long *tilt, long *focus) {
     fclose(f);
 }
 
-static void ptz_pos_write(long pan, long tilt, long focus, bool persist) {
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "PAN_MS=%ld\nTILT_MS=%ld\nFOCUS_MS=%ld\n",
-                     pan, tilt, focus);
-    if (n <= 0 || (size_t)n >= sizeof(buf)) return;
-    FILE *f = fopen(PTZ_POS_TMP ".tmp", "w");
-    if (f) {
-        fwrite(buf, 1, (size_t)n, f);
-        fclose(f);
-        rename(PTZ_POS_TMP ".tmp", PTZ_POS_TMP);
-    }
-    if (!persist) return;
-    char cur[128] = "";
-    FILE *fe = fopen(PTZ_POS_ETC, "r");
-    if (fe) {
-        size_t r = fread(cur, 1, sizeof(cur) - 1, fe);
-        cur[r] = '\0';
-        fclose(fe);
-    }
-    if (strcmp(cur, buf) != 0) {
-        FILE *fw = fopen(PTZ_POS_ETC ".tmp", "w");
-        if (fw) {
-            fwrite(buf, 1, (size_t)n, fw);
-            fclose(fw);
-            if (rename(PTZ_POS_ETC ".tmp", PTZ_POS_ETC) != 0)
-                unlink(PTZ_POS_ETC ".tmp");
+
+static void load_axis_bounds(double *pmin_out, double *pmax_out,
+                             double *tmin_out, double *tmax_out) {
+    double pmin = -g_cfg.pan_range_ms, pmax = g_cfg.pan_range_ms;
+    double tmin = -g_cfg.tilt_range_ms, tmax = g_cfg.tilt_range_ms;
+    FILE *lf = fopen("/etc/motorsd/limits.conf", "r");
+    if (lf) {
+        int pe = 0, te = 0, hpe = 0, hte = 0;
+        long spmin = 0, spmax = 0, stmin = 0, stmax = 0;
+        long hpmin = 0, hpmax = 0, htmin = 0, htmax = 0;
+        long lv = 0;
+        char lline[128];
+        while (fgets(lline, sizeof(lline), lf)) {
+            if (sscanf(lline, "PAN_LIMIT_ENABLED=%ld", &lv) == 1) pe = (lv != 0);
+            else if (sscanf(lline, "PAN_MIN_MS=%ld", &lv) == 1) spmin = lv;
+            else if (sscanf(lline, "PAN_MAX_MS=%ld", &lv) == 1) spmax = lv;
+            else if (sscanf(lline, "TILT_LIMIT_ENABLED=%ld", &lv) == 1) te = (lv != 0);
+            else if (sscanf(lline, "TILT_MIN_MS=%ld", &lv) == 1) stmin = lv;
+            else if (sscanf(lline, "TILT_MAX_MS=%ld", &lv) == 1) stmax = lv;
+            else if (sscanf(lline, "HARD_PAN_LIMIT_ENABLED=%ld", &lv) == 1) hpe = (lv != 0);
+            else if (sscanf(lline, "HARD_PAN_MIN_MS=%ld", &lv) == 1) hpmin = lv;
+            else if (sscanf(lline, "HARD_PAN_MAX_MS=%ld", &lv) == 1) hpmax = lv;
+            else if (sscanf(lline, "HARD_TILT_LIMIT_ENABLED=%ld", &lv) == 1) hte = (lv != 0);
+            else if (sscanf(lline, "HARD_TILT_MIN_MS=%ld", &lv) == 1) htmin = lv;
+            else if (sscanf(lline, "HARD_TILT_MAX_MS=%ld", &lv) == 1) htmax = lv;
+        }
+        fclose(lf);
+        if (pe && spmax > spmin) {
+            pmin = (double)spmin;
+            pmax = (double)spmax;
+        } else if (hpe && hpmax > hpmin) {
+            pmin = (double)hpmin;
+            pmax = (double)hpmax;
+        }
+        if (te && stmax > stmin) {
+            tmin = (double)stmin;
+            tmax = (double)stmax;
+        } else if (hte && htmax > htmin) {
+            tmin = (double)htmin;
+            tmax = (double)htmax;
         }
     }
+    *pmin_out = pmin;
+    *pmax_out = pmax;
+    *tmin_out = tmin;
+    *tmax_out = tmax;
 }
 
 static void ptz_pos_read_live(long *pan, long *tilt, long *focus, bool *moving) {
@@ -573,7 +591,6 @@ static bool drive_axis_tracked(struct motors_client *cl, enum motors_client_axis
     int dp = (axis == MOTORS_PAN) ? (dir == MOTORS_RIGHT ? 1 : -1) : 0;
     int dt = (axis == MOTORS_TILT) ? (dir == MOTORS_UP ? 1 : -1) : 0;
     int df = (axis == MOTORS_FOCUS) ? (dir == MOTORS_FAR ? 1 : -1) : 0;
-    double speed_scale = (speed > 0 && speed < 63) ? ((double)speed / 63.0) : 1.0;
 
     unsigned rem = total_ms;
     while (rem >= 30U) {
@@ -614,13 +631,8 @@ static bool drive_axis_tracked(struct motors_client *cl, enum motors_client_axis
                 uint64_t t_end = (c_ms >= t0 && c_ms <= t1) ? c_ms : t1;
                 long el = (t_end > t0) ? (long)(t_end - t0) : 0;
                 if (el > (long)chunk) el = (long)chunk;
-                long scaled = (long)llround((double)el * speed_scale);
                 ptz_live_clear();
-                if (scaled >= 20) {
-                    ptz_pos_write(pan + (long)dp * scaled,
-                                  tilt + (long)dt * scaled,
-                                  focus + (long)df * scaled, true);
-                }
+                (void)el;
                 sleep_ms(100);
                 return false;
             }
@@ -630,10 +642,7 @@ static bool drive_axis_tracked(struct motors_client *cl, enum motors_client_axis
         }
 
         ptz_live_clear();
-        long scaled = (long)llround((double)chunk * speed_scale);
-        ptz_pos_write(pan + (long)dp * scaled,
-                      tilt + (long)dt * scaled,
-                      focus + (long)df * scaled, false);
+        (void)dp; (void)dt; (void)df; (void)pan; (void)tilt; (void)focus;
         rem -= chunk;
         if (rem >= 30U) sleep_ms(80);
     }
@@ -742,9 +751,7 @@ static bool drive_pan_tilt_tracked(struct motors_client *cl,
                 long el = (t_end > t0) ? (long)(t_end - t0) : 0;
                 if (el > (long)chunk) el = (long)chunk;
                 ptz_live_clear();
-                if (el >= 20) {
-                    ptz_pos_write(pan + (long)dp * el, tilt + (long)dt * el, focus, true);
-                }
+                (void)el;
                 sleep_ms(100);
                 return false;
             }
@@ -755,8 +762,6 @@ static bool drive_pan_tilt_tracked(struct motors_client *cl,
 
         (void)motors_stop_all(cl, err, sizeof(err));
         ptz_live_clear();
-        ptz_pos_write(pan + (long)dp * (long)chunk,
-                      tilt + (long)dt * (long)chunk, focus, false);
         rem_p -= chunk;
         rem_t -= chunk;
         if (rem_p >= 30U || rem_t >= 30U) sleep_ms(40);
@@ -853,8 +858,12 @@ static void execute_job(const struct ptz_job *job) {
         if (job->has_pt) {
             long cur_p = 0, cur_t = 0, cur_f = 0;
             ptz_pos_read(&cur_p, &cur_t, &cur_f);
-            long tgt_p = (long)llround(clamp_d(job->vx, -1.0, 1.0) * g_cfg.pan_range_ms);
-            long tgt_t = (long)llround(clamp_d(job->vy, -1.0, 1.0) * g_cfg.tilt_range_ms);
+            double pmin, pmax, tmin, tmax;
+            load_axis_bounds(&pmin, &pmax, &tmin, &tmax);
+            double nx = (clamp_d(job->vx, -1.0, 1.0) + 1.0) * 0.5;
+            double ny = (clamp_d(job->vy, -1.0, 1.0) + 1.0) * 0.5;
+            long tgt_p = (long)llround(pmin + nx * (pmax - pmin));
+            long tgt_t = (long)llround(tmin + ny * (tmax - tmin));
             long dp = tgt_p - cur_p;
             long dt = tgt_t - cur_t;
             if (labs(dp) >= 40 || labs(dt) >= 40) {
@@ -917,7 +926,17 @@ static void execute_job(const struct ptz_job *job) {
                                     (unsigned)labs(df), 0, job->gen);
         }
         if (ok) {
-            ptz_pos_write(pr->pan_ms, pr->tilt_ms, pr->has_focus ? pr->focus_ms : cur_f, true);
+            double pmin, pmax, tmin, tmax;
+            load_axis_bounds(&pmin, &pmax, &tmin, &tmax);
+            if ((double)pr->pan_ms >= pmin && (double)pr->pan_ms <= pmax &&
+                (double)pr->tilt_ms >= tmin && (double)pr->tilt_ms <= tmax) {
+                char sp_req[256], sp_resp[512];
+                snprintf(sp_req, sizeof(sp_req),
+                         "{\"version\":1,\"id\":\"sp\",\"op\":\"set_position\","
+                         "\"pan_ms\":%ld,\"tilt_ms\":%ld,\"focus_ms\":%ld}",
+                         pr->pan_ms, pr->tilt_ms, pr->has_focus ? pr->focus_ms : cur_f);
+                (void)motors_request(cl, sp_req, sp_resp, sizeof(sp_resp), err, sizeof(err));
+            }
         }
     } else if (job->kind == JOB_FOCUS) {
         unsigned dur = job->timeout_ms > 0 ? job->timeout_ms : 400U;
@@ -928,12 +947,8 @@ static void execute_job(const struct ptz_job *job) {
         }
     }
 
-    /* Persist final position and release motor lease cleanly. */
     bool should_af = false;
     if (!job_cancelled(job->gen)) {
-        long p = 0, t = 0, f = 0;
-        ptz_pos_read(&p, &t, &f);
-        ptz_pos_write(p, t, f, true);
         if (g_cfg.post_zoom_af) {
             if (job->kind == JOB_PRESET && (job->preset.run_af || job->has_zoom)) {
                 should_af = true;
@@ -1625,8 +1640,10 @@ static int handle_soap_request(const char *headers, const char *body,
         bool live_mv = false;
         ptz_pos_read_live(&pan, &tilt, &focus, &live_mv);
         double mag = current_mag_or_cached();
-        double pan_norm = clamp_d((double)pan / g_cfg.pan_range_ms, -1.0, 1.0);
-        double tilt_norm = clamp_d((double)tilt / g_cfg.tilt_range_ms, -1.0, 1.0);
+        double pmin, pmax, tmin, tmax;
+        load_axis_bounds(&pmin, &pmax, &tmin, &tmax);
+        double pan_norm = clamp_d(2.0 * ((double)pan - pmin) / (pmax - pmin) - 1.0, -1.0, 1.0);
+        double tilt_norm = clamp_d(2.0 * ((double)tilt - tmin) / (tmax - tmin) - 1.0, -1.0, 1.0);
         double zoom_norm = clamp_d((mag - 1.0) / (g_cfg.max_zoom - 1.0), 0.0, 1.0);
 
         pthread_mutex_lock(&g_mu);
